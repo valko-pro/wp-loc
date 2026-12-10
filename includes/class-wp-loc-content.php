@@ -316,6 +316,59 @@ class WP_LOC_Content {
         add_action( 'save_post', [ $this, 'sync_translations' ], 30, 2 );
         add_action( 'set_object_terms', [ $this, 'handle_set_object_terms' ], 20, 4 );
         add_action( 'before_delete_post', [ $this, 'handle_delete_post' ] );
+        add_action( 'wp_loc_term_translation_created', [ $this, 'backfill_term_translation' ], 10, 5 );
+    }
+
+    /**
+     * Put a freshly created term translation on the existing post translations.
+     *
+     * Posts translated before the term had a translation in $lang got nothing for it
+     * (a missing translation never falls back to the source term), and nothing re-runs
+     * the term sync afterwards: a brand translated after its products left every
+     * translated product without that brand. Re-sync the taxonomy from each source post
+     * onto its $lang sibling, the same mapping a save would apply.
+     *
+     * ponytail: one sync per source post — fine for brand-sized terms; a term on
+     * thousands of posts would want a background batch.
+     */
+    public function backfill_term_translation( int $new_term_id, int $source_term_id, string $taxonomy, string $lang, string $source_lang ): void {
+        if ( ! WP_LOC_Admin_Settings::should_sync_post_taxonomies() ) {
+            return;
+        }
+
+        $object_ids = WP_LOC_Terms::without_language_filter(
+            static fn() => get_objects_in_term( $source_term_id, $taxonomy )
+        );
+
+        if ( is_wp_error( $object_ids ) || empty( $object_ids ) ) {
+            return;
+        }
+
+        $db = WP_LOC::instance()->db;
+        $was_syncing = self::$syncing;
+        self::$syncing = true;
+
+        try {
+            foreach ( $object_ids as $object_id ) {
+                $post = get_post( (int) $object_id );
+
+                if ( ! $post instanceof \WP_Post || ! in_array( $taxonomy, $this->get_syncable_taxonomies( $post->post_type ), true ) ) {
+                    continue;
+                }
+
+                $element_type = WP_LOC_DB::post_element_type( $post->post_type );
+                $translation_id = $db->get_element_translation( $post->ID, $element_type, $lang );
+
+                if ( ! $translation_id ) {
+                    continue;
+                }
+
+                $target = [ $lang => (object) [ 'element_id' => $translation_id ] ];
+                $this->sync_post_terms( $post->ID, $post, $target, $source_lang, [ $taxonomy ] );
+            }
+        } finally {
+            self::$syncing = $was_syncing;
+        }
     }
 
     /**
